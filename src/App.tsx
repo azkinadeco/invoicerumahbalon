@@ -49,6 +49,9 @@ import {
   invoiceSeq,
   fetchCloudInvoiceNumbers,
   saveInvoiceToDatabase,
+  fetchCloudInvoices,
+  loadAppState,
+  saveAppState,
   type Session,
 } from './lib/cloud';
 import { InvoicePaper } from './components/InvoicePaper';
@@ -58,6 +61,8 @@ import { HistoryModal } from './components/HistoryModal';
 const SETTINGS_KEY = 'rumahbalon-inv-settings-v1';
 const DRAFT_KEY = 'rumahbalon-inv-current-draft-v1';
 const HISTORY_KEY = 'rumahbalon-inv-history-v1';
+const SETTINGS_TS_KEY = 'rumahbalon-inv-settings-ts-v1';
+const HISTORY_LIMIT = 300;
 const COUNTER_KEY = 'rumahbalon-inv-counter-v1';
 const INSTALL_TIP_KEY = 'rumahbalon-inv-hide-install-tip-v1';
 
@@ -188,6 +193,107 @@ export default function App() {
   }, []);
 
   const userEmail = session?.user?.email || '';
+
+  // ---------- Auto-sync (settings + last draft) across devices ----------
+  const [syncStatus, setSyncStatus] = useState<'off' | 'syncing' | 'ok' | 'error'>('off');
+  const [syncReady, setSyncReady] = useState(false);
+  const lastPushed = useRef({ settings: '', draft: '' });
+  const toTime = (v?: string) => {
+    const t = v ? Date.parse(v) : 0;
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  const pullCloud = async (email: string) => {
+    const [cs, cd, invoices] = await Promise.all([
+      loadAppState<ShopSettings>(email, 'settings'),
+      loadAppState<InvoiceDraft>(email, 'draft'),
+      fetchCloudInvoices(HISTORY_LIMIT),
+    ]);
+    if (invoices) mergeHistory(invoices);
+    if (cs === 'error' || cd === 'error') {
+      setSyncStatus('error');
+      return;
+    }
+    if (cs) {
+      let localTs = 0;
+      try {
+        localTs = toTime(localStorage.getItem(SETTINGS_TS_KEY) || '');
+      } catch {
+        // ignore
+      }
+      if (toTime(cs.updatedAt) > localTs) {
+        const merged = { ...DEFAULT_SHOP_SETTINGS, ...cs.data };
+        lastPushed.current.settings = JSON.stringify(merged);
+        setSettings(merged);
+        try {
+          localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
+          localStorage.setItem(SETTINGS_TS_KEY, cs.updatedAt);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (cd && cd.data && Array.isArray(cd.data.items)) {
+      const local = draftRef.current;
+      if (toTime(cd.data.updatedAt) > toTime(local.updatedAt) && cd.data.id !== local.id) {
+        saveToHistory(local);
+      }
+      if (toTime(cd.data.updatedAt) > toTime(local.updatedAt)) {
+        lastPushed.current.draft = JSON.stringify(cd.data);
+        setDraft(cd.data);
+      }
+    }
+    setSyncReady(true);
+    setSyncStatus('ok');
+  };
+
+  useEffect(() => {
+    if (!userEmail) {
+      setSyncReady(false);
+      setSyncStatus('off');
+      return;
+    }
+    setSyncStatus('syncing');
+    pullCloud(userEmail);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') pullCloud(userEmail);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userEmail]);
+
+  // Push changes shortly after the user stops editing
+  useEffect(() => {
+    if (!userEmail || !syncReady) return;
+    const timer = setTimeout(async () => {
+      const sJson = JSON.stringify(settings);
+      const dJson = JSON.stringify(draft);
+      if (sJson === lastPushed.current.settings && dJson === lastPushed.current.draft) return;
+      setSyncStatus('syncing');
+      let ok = true;
+      if (sJson !== lastPushed.current.settings) {
+        let ts = '';
+        try {
+          ts = localStorage.getItem(SETTINGS_TS_KEY) || '';
+          if (!ts) {
+            ts = new Date().toISOString();
+            localStorage.setItem(SETTINGS_TS_KEY, ts);
+          }
+        } catch {
+          ts = new Date().toISOString();
+        }
+        if (await saveAppState(userEmail, 'settings', settings, ts)) lastPushed.current.settings = sJson;
+        else ok = false;
+      }
+      if (dJson !== lastPushed.current.draft) {
+        if (await saveAppState(userEmail, 'draft', draft, draft.updatedAt)) lastPushed.current.draft = dJson;
+        else ok = false;
+      }
+      setSyncStatus(ok ? 'ok' : 'error');
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [settings, draft, userEmail, syncReady]);
 
   // When signed in, learn the highest number in the database so new numbers never collide
   useEffect(() => {
@@ -334,7 +440,28 @@ export default function App() {
   const saveToHistory = (inv: InvoiceDraft) => {
     if (!inv.clientName.trim() && totals.total === 0) return;
     setHistory((prev) => {
-      const next = [inv, ...prev.filter((x) => x.id !== inv.id)].slice(0, 30);
+      const next = [inv, ...prev.filter((x) => x.id !== inv.id)].slice(0, HISTORY_LIMIT);
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  /** Merge invoices from the database into history; the newer version of each invoice wins */
+  const mergeHistory = (incoming: InvoiceDraft[]) => {
+    setHistory((prev) => {
+      const map = new Map<string, InvoiceDraft>();
+      for (const x of prev) map.set(x.id, x);
+      for (const c of incoming) {
+        const l = map.get(c.id);
+        if (!l || toTime(c.updatedAt) >= toTime(l.updatedAt)) map.set(c.id, c);
+      }
+      const next = [...map.values()]
+        .sort((a, b) => toTime(b.updatedAt) - toTime(a.updatedAt))
+        .slice(0, HISTORY_LIMIT);
       try {
         localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
       } catch {
@@ -377,6 +504,7 @@ export default function App() {
   const handleSaveSettings = (next: ShopSettings) => {
     setSettings(next);
     try {
+      localStorage.setItem(SETTINGS_TS_KEY, new Date().toISOString());
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch {
       // ignore
@@ -859,12 +987,17 @@ export default function App() {
         history={history}
         settings={settings}
         onSelect={(item) => {
+          if (item.id !== draft.id) saveToHistory(draft);
           setDraft(item);
           setMobileTab('form');
           showToast(`Membuka #${item.invoiceNumber}`);
         }}
         onDuplicate={handleDuplicateFromHistory}
         onDelete={handleDeleteHistory}
+        syncStatus={syncStatus}
+        signedIn={!!userEmail}
+        currentId={draft.id}
+        onRefresh={() => userEmail && pullCloud(userEmail)}
       />
     </div>
   );

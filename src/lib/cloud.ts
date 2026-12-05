@@ -181,3 +181,84 @@ export async function saveInvoiceToDatabase(
   }
   return { ok: true, updated: !!existing };
 }
+
+// ---------- Auto-sync of settings + last draft (table rb_app_state) ----------
+
+export interface CloudState<T> {
+  data: T;
+  updatedAt: string;
+}
+
+export async function loadAppState<T>(email: string, key: string): Promise<CloudState<T> | null | 'error'> {
+  const { data, error } = await supabase
+    .from('rb_app_state')
+    .select('data,updated_at')
+    .eq('owner_email', email.toLowerCase())
+    .eq('key', key)
+    .limit(1);
+  if (error) return 'error';
+  const row = data?.[0];
+  return row ? { data: row.data as T, updatedAt: row.updated_at as string } : null;
+}
+
+export async function saveAppState(email: string, key: string, value: unknown, updatedAt: string): Promise<boolean> {
+  const { error } = await supabase
+    .from('rb_app_state')
+    .upsert(
+      { owner_email: email.toLowerCase(), key, data: value, updated_at: updatedAt },
+      { onConflict: 'owner_email,key' }
+    );
+  return !error;
+}
+
+// ---------- Invoice history from the database ----------
+
+const STATUS_FROM_SITE: Record<string, InvoiceDraft['status']> = {
+  sent: 'unpaid',
+  dp_paid: 'dp',
+  paid: 'paid',
+};
+
+function fromSiteInvoice(inv: SiteInvoice): InvoiceDraft {
+  const total = Number(inv.total) || 0;
+  const paidAmt = Number(inv.dpPaidAmount) || 0;
+  const status: InvoiceDraft['status'] =
+    STATUS_FROM_SITE[inv.status] ?? (paidAmt >= total && total > 0 ? 'paid' : paidAmt > 0 ? 'dp' : 'unpaid');
+  const updatedAt = String(inv.updatedAt || new Date().toISOString());
+  return {
+    id: String(inv.id),
+    invoiceNumber: String(inv.invoiceNumber || ''),
+    invoiceDate: inv.invoiceDate || '',
+    eventDate: inv.bookingDate || '',
+    eventTime: inv.eventTime || '',
+    clientName: inv.clientName || '',
+    clientPhone: inv.clientPhone || '',
+    venue: inv.venue || inv.clientAddress || '',
+    themeNote: inv.themeNote || '',
+    items: (Array.isArray(inv.items) ? inv.items : []).map((it: SiteInvoice, i: number) => ({
+      id: String(it.id || `item-${i}`),
+      description: it.description || '',
+      quantity: Number(it.quantity) || 1,
+      unitPrice: Number(it.unitPrice) || 0,
+    })),
+    discount: Number(inv.discount) || 0,
+    dpPaid: status === 'dp' ? paidAmt : 0,
+    status,
+    updatedAt,
+    cloudSavedAt: updatedAt,
+  };
+}
+
+/** Latest invoices saved in the database, newest first; null when unreadable. */
+export async function fetchCloudInvoices(limit = 300): Promise<InvoiceDraft[] | null> {
+  const { data, error } = await supabase
+    .from('rb_invoices')
+    .select('data')
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+  if (error || !data) return null;
+  return data
+    .map((r: { data: SiteInvoice | null }) => r.data)
+    .filter((d): d is SiteInvoice => !!d && !!d.id)
+    .map(fromSiteInvoice);
+}
